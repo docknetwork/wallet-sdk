@@ -11,6 +11,12 @@ import {
 import { logger } from '@docknetwork/wallet-sdk-data-store/src/logger';
 import { edvService } from '@docknetwork/wallet-sdk-wasm/src/services/edv';
 import { utilCryptoService } from '@docknetwork/wallet-sdk-wasm/src/services/util-crypto';
+import {
+  CloudWalletEdvEndpoint,
+  edvEndpointForWrite,
+  edvEndpointsForFetch,
+  endpointsInFallbackOrder,
+} from './edv-endpoints';
 
 export const SYNC_MARKER_TYPE = 'SyncMarkerDocument';
 export const MNEMONIC_WORD_COUNT = 12;
@@ -475,8 +481,9 @@ export async function recoverCloudWalletMasterKey(mnemonic: string): Promise<Uin
  *
  * @param {Object} params
  * @param {DataStore} [params.dataStore] - Optional data store
- * @param {string} params.edvUrl - EDV service URL
- * @param {string} params.authKey - Authentication key
+ * @param {string} params.edvUrl - EDV service URL. Used when `endpoints` is omitted.
+ * @param {string} params.authKey - Authentication key for `edvUrl`
+ * @param {CloudWalletEdvEndpoint[]} [params.endpoints] - Production and, in test builds, staging EDVs
  * @param {Uint8Array} [params.masterKey] - Pre-derived master key (takes precedence over mnemonic)
  * @param {string} [params.mnemonic] - BIP-39 mnemonic used to derive the master key
  */
@@ -484,21 +491,66 @@ export async function initializeCloudWallet({
   dataStore,
   edvUrl,
   authKey,
+  endpoints,
   masterKey,
   mnemonic,
 }: {
   dataStore?: DataStore;
   edvUrl: string;
   authKey: string;
+  endpoints?: CloudWalletEdvEndpoint[];
   masterKey?: Uint8Array;
   mnemonic?: string;
 }) {
-  if (masterKey) {
-    await edvService.initializeFromMasterKey({ masterKey, edvUrl, authKey });
-  } else if (mnemonic) {
-    await edvService.initializeFromMnemonic({ mnemonic, edvUrl, authKey });
-  } else {
+  if (!masterKey && !mnemonic) {
     throw new Error('Either masterKey or mnemonic is required');
+  }
+
+  const configuredEndpoints: CloudWalletEdvEndpoint[] =
+    endpoints && endpoints.length
+      ? endpointsInFallbackOrder(endpoints)
+      : [{id: 'production', edvUrl, authKey}];
+
+  // Production is initialized last so callers that omit edvUrl keep using it.
+  const initOrder = [...configuredEndpoints].sort((a, b) => {
+    if (a.id === 'production') {
+      return 1;
+    }
+    if (b.id === 'production') {
+      return -1;
+    }
+    return 0;
+  });
+
+  const initialized = new Set<CloudWalletEdvEndpoint>();
+  for (const endpoint of initOrder) {
+    const params = {
+      edvUrl: endpoint.edvUrl,
+      authKey: endpoint.authKey,
+    };
+    try {
+      if (masterKey) {
+        await edvService.initializeFromMasterKey({masterKey, ...params});
+      } else {
+        await edvService.initializeFromMnemonic({mnemonic, ...params});
+      }
+      initialized.add(endpoint);
+    } catch (error) {
+      // Production must work. An unreachable staging EDV in a test build is skipped.
+      if (endpoint.id === 'production' || configuredEndpoints.length === 1) {
+        throw error;
+      }
+      logger.error(
+        `Unable to initialize EDV ${endpoint.edvUrl}, skipping it: ${error.message}`,
+      );
+    }
+  }
+
+  const resolvedEndpoints = configuredEndpoints.filter(endpoint =>
+    initialized.has(endpoint),
+  );
+  if (!resolvedEndpoints.length) {
+    throw new Error('No EDV endpoint could be initialized');
   }
 
   const documentQueues = new Map<string, DocumentQueue>();
@@ -571,26 +623,65 @@ export async function initializeCloudWallet({
     });
   }
 
-  async function findDocumentByContentId(id) {
-    const result = await edvService.find({
+  function findInEndpoint(endpoint: CloudWalletEdvEndpoint, id) {
+    return edvService.find({
+      edvUrl: endpoint.edvUrl,
       equals: {
         'content.id': id,
       },
     });
+  }
 
-    return result.documents[0];
+  async function locateDocument(id) {
+    const targets = edvEndpointsForFetch(id, resolvedEndpoints);
+    let writeTargetError;
+
+    for (const endpoint of targets) {
+      try {
+        const result = await findInEndpoint(endpoint, id);
+        const document = result.documents[0];
+        if (document) {
+          return {document, endpoint};
+        }
+      } catch (error) {
+        if (endpoint === targets[0]) {
+          writeTargetError = error;
+        }
+        logger.error(
+          `Unable to look up ${id} in ${endpoint.edvUrl}: ${error.message}`,
+        );
+      }
+    }
+
+    // New documents are written to targets[0]. If it could not be checked,
+    // "not found" could make the caller insert a duplicate there.
+    if (writeTargetError) {
+      throw writeTargetError;
+    }
+
+    return {document: undefined, endpoint: undefined};
+  }
+
+  async function findDocumentByContentId(id) {
+    const {document} = await locateDocument(id);
+    return document;
   }
 
   async function updateDocumentByContentId(documentContent) {
-    const edvDocument = await findDocumentByContentId(documentContent.id);
+    const {document: edvDocument, endpoint} = await locateDocument(
+      documentContent.id,
+    );
 
-    if (!edvDocument) {
+    if (!edvDocument || !endpoint) {
       throw new Error('Document not found in EDV');
     }
 
-    logger.debug(`Updating document ${documentContent.id} in EDV`);
+    logger.debug(
+      `Updating document ${documentContent.id} in EDV ${endpoint.edvUrl}`,
+    );
 
     await edvService.update({
+      edvUrl: endpoint.edvUrl,
       document: {
         id: edvDocument.id,
         content: documentContent,
@@ -603,8 +694,12 @@ export async function initializeCloudWallet({
   async function addDocumentHandler(content) {
     return enqueueOperation(content.id, async () => {
       try {
-        logger.debug(`Adding document to EDV: ${content.id}`);
+        const endpoint = edvEndpointForWrite(content.id, resolvedEndpoints);
+        logger.debug(
+          `Adding document to EDV ${endpoint?.edvUrl}: ${content.id}`,
+        );
         await edvService.insert({
+          edvUrl: endpoint?.edvUrl,
           document: {
             content: content,
           },
@@ -620,8 +715,31 @@ export async function initializeCloudWallet({
     return enqueueOperation(documentId, async () => {
       try {
         logger.debug(`Removing document from EDV: ${documentId}`);
-        const edvDocument = await findDocumentByContentId(documentId);
-        await edvService.delete({ document: edvDocument });
+        // Delete every copy. A copy left in the other EDV would be pulled back.
+        let removed = 0;
+        for (const endpoint of edvEndpointsForFetch(
+          documentId,
+          resolvedEndpoints,
+        )) {
+          try {
+            const result = await findInEndpoint(endpoint, documentId);
+            for (const edvDocument of result.documents) {
+              await edvService.delete({
+                edvUrl: endpoint.edvUrl,
+                document: edvDocument,
+              });
+              removed += 1;
+            }
+          } catch (error) {
+            logger.error(
+              `Unable to remove ${documentId} from ${endpoint.edvUrl}: ${error.message}`,
+            );
+          }
+        }
+        if (!removed) {
+          logger.debug(`Document ${documentId} not found in any EDV`);
+          return;
+        }
         // TODO: Remove this once we figure out why the data store is empty after deleting a document
         await pullDocuments();
         logger.debug(`Document removed from EDV: ${documentId}`);
@@ -679,11 +797,50 @@ export async function initializeCloudWallet({
   async function pullDocuments() {
     logger.debug('Pulling documents from EDV');
 
-    const allDocs = await edvService.find({});
+    // A document can exist in both EDVs. Keep the copy from the EDV its id routes to.
+    const chosen = new Map<string, {doc: any; rank: number}>();
+    let pulled = 0;
+    let lastError;
 
-    logger.debug(`Documents found in EDV: ${allDocs.documents.length}`);
+    for (const endpoint of resolvedEndpoints) {
+      let allDocs;
+      try {
+        allDocs = await edvService.find({edvUrl: endpoint.edvUrl});
+        pulled += 1;
+      } catch (error) {
+        lastError = error;
+        logger.error(
+          `Unable to pull documents from ${endpoint.edvUrl}: ${error.message}`,
+        );
+        continue;
+      }
 
-    for (const doc of allDocs.documents) {
+      logger.debug(
+        `Documents found in ${endpoint.edvUrl}: ${allDocs.documents.length}`,
+      );
+
+      for (const doc of allDocs.documents) {
+        const id = doc?.content?.id;
+        if (!id) {
+          continue;
+        }
+        const rank = edvEndpointsForFetch(id, resolvedEndpoints).indexOf(
+          endpoint,
+        );
+        const current = chosen.get(id);
+        if (!current || rank < current.rank) {
+          chosen.set(id, {doc, rank});
+        }
+      }
+    }
+
+    if (pulled === 0 && lastError) {
+      throw lastError;
+    }
+
+    const documents = [];
+    for (const {doc} of chosen.values()) {
+      documents.push(doc);
       const edvDoc = doc.content;
       const walletDoc = await dataStore.documents.getDocumentById(edvDoc.id);
 
@@ -696,15 +853,18 @@ export async function initializeCloudWallet({
         });
       }
     }
-    return allDocs;
+
+    return {documents};
   }
 
   async function clearEdvDocuments() {
-    const allDocs = await edvService.find({});
+    for (const endpoint of resolvedEndpoints) {
+      const allDocs = await edvService.find({edvUrl: endpoint.edvUrl});
 
-    for (const doc of allDocs.documents) {
-      await edvService.delete({ document: doc });
-      await new Promise(resolve => setTimeout(resolve, 100));
+      for (const doc of allDocs.documents) {
+        await edvService.delete({edvUrl: endpoint.edvUrl, document: doc});
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
     }
   }
 
