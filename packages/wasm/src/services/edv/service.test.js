@@ -324,4 +324,76 @@ describe('EDVService', () => {
       ).rejects.toThrow('Decryption failed');
     });
   });
+
+  describe('multiple EDV clients', () => {
+    it('queries the client registered for the requested URL', async () => {
+      const staging = {
+        find: jest.fn().mockResolvedValue({documents: ['staging']}),
+      };
+      const production = {
+        find: jest.fn().mockResolvedValue({documents: ['production']}),
+      };
+      service.clients.set('https://edv-staging.example', {
+        storageInterface: staging,
+      });
+      service.storageInterface = production;
+
+      await expect(
+        service.find({
+          edvUrl: 'https://edv-staging.example',
+          equals: {'content.id': 'https://creds-staging.truvera.io/a'},
+        }),
+      ).resolves.toEqual({documents: ['staging']});
+
+      expect(staging.find).toHaveBeenCalledWith({
+        equals: {'content.id': 'https://creds-staging.truvera.io/a'},
+      });
+      expect(production.find).not.toHaveBeenCalled();
+    });
+
+    it('registers the cloud wallet vault but not a key-mapping vault on the same URL', async () => {
+      const url = 'https://edv.example';
+      jest.spyOn(service, 'deriveKeys').mockResolvedValue({
+        verificationKey: 'vk',
+        agreementKey: 'ak',
+        hmacKey: 'hk',
+      });
+      jest.spyOn(service, 'initialize').mockImplementation(async () => {
+        service.storageInterface = {id: 'wallet-vault'};
+      });
+
+      await service.initializeFromMasterKey({
+        masterKey: new Uint8Array([1]),
+        edvUrl: url,
+        authKey: 'auth',
+      });
+
+      service.storageInterface = {id: 'key-mapping-vault'};
+
+      expect(service.storageFor(url).id).toBe('wallet-vault');
+      expect(service.storageFor().id).toBe('key-mapping-vault');
+    });
+
+    it('throws for a URL that was never initialized', () => {
+      expect(() => service.storageFor('https://unknown.example')).toThrow(
+        'EDV client is not initialized for https://unknown.example',
+      );
+    });
+
+    it('keeps each initialized URL', () => {
+      service.storageInterface = {id: 'first'};
+      service.controller = 'controller-1';
+      service.rememberClient('https://edv-staging.example');
+
+      service.storageInterface = {id: 'second'};
+      service.controller = 'controller-2';
+      service.rememberClient('https://edv.example');
+
+      expect(service.storageFor('https://edv-staging.example').id).toBe(
+        'first',
+      );
+      expect(service.storageFor('https://edv.example').id).toBe('second');
+      expect(service.storageFor().id).toBe('second');
+    });
+  });
 });
