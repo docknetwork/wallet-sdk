@@ -324,4 +324,237 @@ describe('EDVService', () => {
       ).rejects.toThrow('Decryption failed');
     });
   });
+
+  describe('multiple EDV clients', () => {
+    it('queries the client registered for the requested URL', async () => {
+      const staging = {
+        find: jest.fn().mockResolvedValue({documents: ['staging']}),
+      };
+      const production = {
+        find: jest.fn().mockResolvedValue({documents: ['production']}),
+      };
+      service.clients.set('https://edv-staging.example', {
+        storageInterface: staging,
+      });
+      service.storageInterface = production;
+
+      await expect(
+        service.find({
+          edvUrl: 'https://edv-staging.example',
+          equals: {'content.id': 'https://creds-staging.truvera.io/a'},
+        }),
+      ).resolves.toEqual({documents: ['staging']});
+
+      expect(staging.find).toHaveBeenCalledWith({
+        equals: {'content.id': 'https://creds-staging.truvera.io/a'},
+      });
+      expect(production.find).not.toHaveBeenCalled();
+    });
+
+    it('registers the cloud wallet vault but not a key-mapping vault on the same URL', async () => {
+      const url = 'https://edv.example';
+      jest.spyOn(service, 'deriveKeys').mockResolvedValue({
+        verificationKey: 'vk',
+        agreementKey: 'ak',
+        hmacKey: 'hk',
+      });
+      jest.spyOn(service, 'initialize').mockImplementation(async () => {
+        service.storageInterface = {id: 'wallet-vault'};
+      });
+
+      await service.initializeFromMasterKey({
+        masterKey: new Uint8Array([1]),
+        edvUrl: url,
+        authKey: 'auth',
+      });
+
+      service.storageInterface = {id: 'key-mapping-vault'};
+
+      expect(service.storageFor(url).id).toBe('wallet-vault');
+      expect(service.storageFor().id).toBe('key-mapping-vault');
+    });
+
+    it('throws for a URL that was never initialized', () => {
+      expect(() => service.storageFor('https://unknown.example')).toThrow(
+        'EDV client is not initialized for https://unknown.example',
+      );
+    });
+
+    it('registers the client from that initialization when the shared field was overwritten', async () => {
+      const staging = {id: 'staging-vault'};
+      const production = {id: 'production-vault'};
+      jest.spyOn(service, 'deriveKeys').mockResolvedValue({
+        verificationKey: 'vk',
+        agreementKey: 'ak',
+        hmacKey: 'hk',
+      });
+      jest.spyOn(service, 'initialize').mockImplementation(async () => {
+        service.storageInterface = production;
+        service.controller = 'production';
+        return {storageInterface: staging, controller: 'staging'};
+      });
+
+      await service.initializeFromMasterKey({
+        masterKey: new Uint8Array([1]),
+        edvUrl: 'https://edv-staging.example',
+        authKey: 'auth',
+      });
+
+      expect(service.storageFor('https://edv-staging.example')).toBe(staging);
+      expect(service.storageFor()).toBe(production);
+    });
+
+    it('keeps each initialized URL', () => {
+      service.storageInterface = {id: 'first'};
+      service.controller = 'controller-1';
+      service.rememberClient('https://edv-staging.example');
+
+      service.storageInterface = {id: 'second'};
+      service.controller = 'controller-2';
+      service.rememberClient('https://edv.example');
+
+      expect(service.storageFor('https://edv-staging.example').id).toBe(
+        'first',
+      );
+      expect(service.storageFor('https://edv.example').id).toBe('second');
+      expect(service.storageFor().id).toBe('second');
+    });
+  });
+
+  describe('document routing', () => {
+    it('updates, inserts, and deletes on the client for that URL', async () => {
+      const storage = {
+        update: jest.fn().mockReturnValue('updated'),
+        insert: jest.fn().mockResolvedValue('inserted'),
+        delete: jest.fn().mockReturnValue(true),
+      };
+      service.clients.set('https://edv.example', {storageInterface: storage});
+
+      expect(
+        service.update({
+          edvUrl: 'https://edv.example',
+          id: '1',
+          content: {a: 1},
+        }),
+      ).toBe('updated');
+      expect(storage.update).toHaveBeenCalledWith({id: '1', content: {a: 1}});
+
+      await expect(
+        service.insert({edvUrl: 'https://edv.example', content: {b: 2}}),
+      ).resolves.toBe('inserted');
+      expect(storage.insert).toHaveBeenCalledWith({content: {b: 2}});
+
+      expect(
+        service.delete({
+          edvUrl: 'https://edv.example',
+          document: {id: '1'},
+        }),
+      ).toBe(true);
+      expect(storage.delete).toHaveBeenCalledWith({document: {id: '1'}});
+    });
+
+    it('uses the active storage when no URL is given', async () => {
+      const storage = {
+        find: jest.fn().mockResolvedValue({documents: []}),
+        update: jest.fn().mockReturnValue('updated'),
+        insert: jest.fn().mockResolvedValue('inserted'),
+        delete: jest.fn().mockReturnValue(true),
+      };
+      service.storageInterface = storage;
+
+      await expect(service.find()).resolves.toEqual({documents: []});
+      expect(service.update()).toBe('updated');
+      await expect(service.insert()).resolves.toBe('inserted');
+      expect(service.delete()).toBe(true);
+
+      expect(storage.find).toHaveBeenCalledWith({});
+      expect(storage.update).toHaveBeenCalledWith({});
+      expect(storage.insert).toHaveBeenCalledWith({});
+      expect(storage.delete).toHaveBeenCalledWith({});
+    });
+
+    it('does not wait on another EDV insert', async () => {
+      let releaseStaging;
+      const stagingGate = new Promise(resolve => {
+        releaseStaging = resolve;
+      });
+      const staging = {insert: jest.fn(() => stagingGate)};
+      const production = {insert: jest.fn().mockResolvedValue('ok')};
+      service.clients.set('https://edv-staging.example', {
+        storageInterface: staging,
+      });
+      service.clients.set('https://edv.example', {
+        storageInterface: production,
+      });
+
+      const stagingInsert = service.insert({
+        edvUrl: 'https://edv-staging.example',
+        id: '1',
+      });
+      await expect(
+        service.insert({edvUrl: 'https://edv.example', id: '2'}),
+      ).resolves.toBe('ok');
+      expect(production.insert).toHaveBeenCalledWith({id: '2'});
+
+      releaseStaging('staging-ok');
+      await expect(stagingInsert).resolves.toBe('staging-ok');
+    });
+
+    it('inserts on another EDV after an earlier insert fails', async () => {
+      const staging = {
+        insert: jest.fn().mockRejectedValue(new Error('staging failed')),
+      };
+      const production = {
+        insert: jest.fn().mockResolvedValue('ok'),
+      };
+      service.clients.set('https://edv-staging.example', {
+        storageInterface: staging,
+      });
+      service.clients.set('https://edv.example', {
+        storageInterface: production,
+      });
+
+      await expect(
+        service.insert({edvUrl: 'https://edv-staging.example', id: '1'}),
+      ).rejects.toThrow('staging failed');
+      await expect(
+        service.insert({edvUrl: 'https://edv.example', id: '2'}),
+      ).resolves.toBe('ok');
+
+      expect(production.insert).toHaveBeenCalledWith({id: '2'});
+    });
+
+    it('rejects insert failures after logging them', async () => {
+      service.storageInterface = {
+        insert: jest.fn().mockRejectedValue(new Error('insert failed')),
+      };
+
+      await expect(service.insert({id: '1'})).rejects.toThrow('insert failed');
+    });
+
+    it('leaves non-object params unchanged', () => {
+      expect(service.splitEdvUrl()).toEqual({edvUrl: undefined, rest: {}});
+      expect(service.splitEdvUrl(null)).toEqual({
+        edvUrl: undefined,
+        rest: null,
+      });
+      expect(service.splitEdvUrl('raw')).toEqual({
+        edvUrl: undefined,
+        rest: 'raw',
+      });
+    });
+
+    it('creates the client map when rememberClient is called without one', () => {
+      service.clients = undefined;
+      service.storageInterface = {id: 'vault'};
+      service.controller = 'did:example';
+
+      service.rememberClient('https://edv.example');
+
+      expect(service.clients.get('https://edv.example')).toEqual({
+        storageInterface: {id: 'vault'},
+        controller: 'did:example',
+      });
+    });
+  });
 });

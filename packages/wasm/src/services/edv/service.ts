@@ -33,7 +33,7 @@ export const HKDF_HASH = 'SHA-256';
 export class EDVService {
   storageInterface: EDVHTTPStorageInterface;
 
-  private insertQueue: Promise<any> = Promise.resolve();
+  private insertQueues: Map<string, Promise<any>> = new Map();
   public controller: string;
 
   rpcMethods = [
@@ -59,6 +59,42 @@ export class EDVService {
    */
   constructor() {
     this.name = serviceName;
+    this.clients = new Map();
+  }
+
+  rememberClient(edvUrl, client?) {
+    if (!this.clients) {
+      this.clients = new Map();
+    }
+    this.clients.set(
+      edvUrl,
+      client || {
+        storageInterface: this.storageInterface,
+        controller: this.controller,
+      },
+    );
+  }
+
+  storageFor(edvUrl) {
+    if (!edvUrl) {
+      return this.storageInterface;
+    }
+
+    const client = this.clients && this.clients.get(edvUrl);
+    if (!client) {
+      throw new Error(`EDV client is not initialized for ${edvUrl}`);
+    }
+
+    return client.storageInterface;
+  }
+
+  splitEdvUrl(params = {}) {
+    if (!params || typeof params !== 'object') {
+      return {edvUrl: undefined, rest: params};
+    }
+
+    const {edvUrl, ...rest} = params;
+    return {edvUrl: edvUrl || undefined, rest};
   }
 
   /**
@@ -97,11 +133,10 @@ export class EDVService {
     };
 
     const {controller} = verificationKey;
-    this.controller = controller;
     const invocationSigner = getKeypairFromDoc(verificationKey);
     invocationSigner.sign = invocationSigner.signer().sign;
 
-    this.storageInterface = new EDVHTTPStorageInterface({
+    const storageInterface = new EDVHTTPStorageInterface({
       url: edvUrl,
       keys,
       invocationSigner,
@@ -113,14 +148,12 @@ export class EDVService {
     let edvId;
     try {
       console.log('Creating EDV with controller:', controller);
-      edvId = await this.storageInterface.createEdv({
+      edvId = await storageInterface.createEdv({
         sequence: 0,
         controller,
       });
     } catch (e) {
-      const existingConfig = await this.storageInterface.findConfigFor(
-        controller,
-      );
+      const existingConfig = await storageInterface.findConfigFor(controller);
       edvId = existingConfig && existingConfig.id;
       if (!edvId) {
         logger.error('Unable to create or find primary EDV:');
@@ -129,16 +162,22 @@ export class EDVService {
     }
 
     logger.log(`EDV found/created: ${edvId} - connecting to it`);
-    this.storageInterface.connectTo(edvId);
+    storageInterface.connectTo(edvId);
 
-    await this.storageInterface.client.ensureIndex({
+    await storageInterface.client.ensureIndex({
       attribute: 'content.id',
       unique: true,
     });
 
-    await this.storageInterface.client.ensureIndex({
+    await storageInterface.client.ensureIndex({
       attribute: 'content.type',
     });
+
+    // Assigned only after a successful connection so a failed EDV does not
+    // replace the client other calls rely on.
+    this.storageInterface = storageInterface;
+    this.controller = controller;
+    return {storageInterface, controller};
   }
 
   async initializeFromMnemonic({
@@ -169,13 +208,18 @@ export class EDVService {
 
     const { verificationKey, agreementKey, hmacKey } = await this.deriveKeys(masterKey);
 
-    return this.initialize({
+    const client = await this.initialize({
       hmacKey,
       agreementKey,
       verificationKey,
       edvUrl,
       authKey,
     });
+
+    // Only the cloud wallet vault is registered per URL. Key-mapping vaults
+    // for passkeys and biometrics call initialize() on the same URL and must not
+    // replace it.
+    this.rememberClient(edvUrl, client);
   }
 
   /**
@@ -277,9 +321,12 @@ export class EDVService {
    *   limit: 10
    * });
    */
-  async find(params: any) {
+  async find(params: any = {}) {
+    const {edvUrl, rest} = this.splitEdvUrl(params);
+    const storage = this.storageFor(edvUrl);
+
     try {
-      return await this.storageInterface.find(params);
+      return await storage.find(rest);
     } catch (error) {
       const isQuery404 =
         error.status === 404 &&
@@ -311,8 +358,9 @@ export class EDVService {
    *   content: { ...existingContent, updated: true }
    * });
    */
-  update(params: any) {
-    return this.storageInterface.update(params);
+  update(params: any = {}) {
+    const {edvUrl, rest} = this.splitEdvUrl(params);
+    return this.storageFor(edvUrl).update(rest);
   }
 
   /**
@@ -331,14 +379,24 @@ export class EDVService {
    *   }
    * });
    */
-  insert(params: any) {
-    this.insertQueue = this.insertQueue.then(() => {
-      return this.storageInterface.insert(params).catch(error => {
-        logger.error('Insert failed:', error);
-        throw error;
-      });
+  insert(params: any = {}) {
+    const {edvUrl, rest} = this.splitEdvUrl(params);
+    const storage = this.storageFor(edvUrl);
+    // Each vault keeps its own order. A slow staging insert must not block production.
+    const queueKey = edvUrl || '';
+    const tail = this.insertQueues.get(queueKey) || Promise.resolve();
+    const operation = tail.then(() => storage.insert(rest));
+    this.insertQueues.set(
+      queueKey,
+      operation.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return operation.catch(error => {
+      logger.error('Insert failed:', error);
+      throw error;
     });
-    return this.insertQueue;
   }
 
   /**
@@ -351,8 +409,9 @@ export class EDVService {
    *   id: 'doc-123'
    * });
    */
-  delete(params: any) {
-    return this.storageInterface.delete(params);
+  delete(params: any = {}) {
+    const {edvUrl, rest} = this.splitEdvUrl(params);
+    return this.storageFor(edvUrl).delete(rest);
   }
 
   /**

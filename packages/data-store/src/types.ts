@@ -86,6 +86,11 @@ export type DataStoreConfigs = {
   cloudWallet?: {
     edvUrl: string;
     authKey: string;
+    endpoints?: Array<{
+      id: 'production' | 'staging';
+      edvUrl: string;
+      authKey: string;
+    }>;
   };
   truveraApi?: {
     apiUrl: string;
