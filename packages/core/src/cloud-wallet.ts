@@ -633,12 +633,31 @@ export async function initializeCloudWallet({
     });
   }
 
+  function endpointIsAvailable(endpoint) {
+    return resolvedEndpoints.includes(endpoint);
+  }
+
   async function locateDocument(id) {
-    const targets = edvEndpointsForFetch(id, resolvedEndpoints);
+    // Route from the configured list. An endpoint that failed to initialize
+    // stays the preferred target, so writes are not silently retargeted.
+    const targets = edvEndpointsForFetch(id, configuredEndpoints);
     let writeTargetError;
+    let lookupError;
     let fallback;
 
     for (const endpoint of targets) {
+      if (!endpointIsAvailable(endpoint)) {
+        const error = new Error(`EDV ${endpoint.edvUrl} is not initialized`);
+        if (endpoint === targets[0]) {
+          writeTargetError = error;
+        }
+        lookupError = lookupError || error;
+        logger.error(
+          `Unable to look up ${id} in ${endpoint.edvUrl}: ${error.message}`,
+        );
+        continue;
+      }
+
       try {
         const result = await findInEndpoint(endpoint, id);
         const document = result.documents[0];
@@ -655,6 +674,7 @@ export async function initializeCloudWallet({
         if (endpoint === targets[0]) {
           writeTargetError = error;
         }
+        lookupError = lookupError || error;
         logger.error(
           `Unable to look up ${id} in ${endpoint.edvUrl}: ${error.message}`,
         );
@@ -663,12 +683,13 @@ export async function initializeCloudWallet({
 
     // A fallback copy can be read while the preferred EDV is down. Updating it
     // would leave the preferred copy stale, so callers that write must see the error.
-    if (writeTargetError && !fallback) {
-      throw writeTargetError;
-    }
-
     if (fallback) {
       return {...fallback, writeTargetError};
+    }
+
+    // Absence is only real when every endpoint that might hold the document answered.
+    if (lookupError) {
+      throw lookupError;
     }
 
     return {document: undefined, endpoint: undefined};
@@ -712,12 +733,17 @@ export async function initializeCloudWallet({
   async function addDocumentHandler(content) {
     return enqueueOperation(content.id, async () => {
       try {
-        const endpoint = edvEndpointForWrite(content.id, resolvedEndpoints);
+        const endpoint = edvEndpointForWrite(content.id, configuredEndpoints);
+        if (!endpoint || !endpointIsAvailable(endpoint)) {
+          throw new Error(
+            `EDV ${endpoint?.edvUrl ?? 'endpoint'} is not initialized`,
+          );
+        }
         logger.debug(
-          `Adding document to EDV ${endpoint?.edvUrl}: ${content.id}`,
+          `Adding document to EDV ${endpoint.edvUrl}: ${content.id}`,
         );
         await edvService.insert({
-          edvUrl: endpoint?.edvUrl,
+          edvUrl: endpoint.edvUrl,
           document: {
             content: content,
           },
@@ -738,8 +764,15 @@ export async function initializeCloudWallet({
         let failed = false;
         for (const endpoint of edvEndpointsForFetch(
           documentId,
-          resolvedEndpoints,
+          configuredEndpoints,
         )) {
+          if (!endpointIsAvailable(endpoint)) {
+            failed = true;
+            logger.error(
+              `Unable to remove ${documentId} from ${endpoint.edvUrl}: EDV is not initialized`,
+            );
+            continue;
+          }
           try {
             const result = await findInEndpoint(endpoint, documentId);
             for (const edvDocument of result.documents) {
@@ -824,6 +857,7 @@ export async function initializeCloudWallet({
 
     // A document can exist in both EDVs. Keep the copy from the EDV its id routes to.
     const chosen = new Map<string, {doc: any; rank: number}>();
+    const checked = new Set<CloudWalletEdvEndpoint>();
     let pulled = 0;
     let lastError;
 
@@ -831,6 +865,7 @@ export async function initializeCloudWallet({
       let allDocs;
       try {
         allDocs = await edvService.find({edvUrl: endpoint.edvUrl});
+        checked.add(endpoint);
         pulled += 1;
       } catch (error) {
         lastError = error;
@@ -849,9 +884,15 @@ export async function initializeCloudWallet({
         if (!id || pendingDeletes.has(id)) {
           continue;
         }
-        const rank = edvEndpointsForFetch(id, resolvedEndpoints).indexOf(
-          endpoint,
-        );
+        const targets = edvEndpointsForFetch(id, configuredEndpoints);
+        const preferred = targets[0];
+        // A fallback copy imported while the preferred EDV is unchecked would
+        // stay in the wallet after that EDV recovers, because pulls do not replace
+        // a document the wallet already has.
+        if (endpoint !== preferred && !checked.has(preferred)) {
+          continue;
+        }
+        const rank = targets.indexOf(endpoint);
         const current = chosen.get(id);
         if (!current || rank < current.rank) {
           chosen.set(id, {doc, rank});

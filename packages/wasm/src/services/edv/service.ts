@@ -33,7 +33,7 @@ export const HKDF_HASH = 'SHA-256';
 export class EDVService {
   storageInterface: EDVHTTPStorageInterface;
 
-  private insertQueue: Promise<any> = Promise.resolve();
+  private insertQueues: Map<string, Promise<any>> = new Map();
   public controller: string;
 
   rpcMethods = [
@@ -382,10 +382,16 @@ export class EDVService {
   insert(params: any = {}) {
     const {edvUrl, rest} = this.splitEdvUrl(params);
     const storage = this.storageFor(edvUrl);
-    const operation = this.insertQueue.then(() => storage.insert(rest));
-    this.insertQueue = operation.then(
-      () => undefined,
-      () => undefined,
+    // Each vault keeps its own order. A slow staging insert must not block production.
+    const queueKey = edvUrl || '';
+    const tail = this.insertQueues.get(queueKey) || Promise.resolve();
+    const operation = tail.then(() => storage.insert(rest));
+    this.insertQueues.set(
+      queueKey,
+      operation.then(
+        () => undefined,
+        () => undefined,
+      ),
     );
     return operation.catch(error => {
       logger.error('Insert failed:', error);

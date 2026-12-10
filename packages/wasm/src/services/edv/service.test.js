@@ -473,6 +473,33 @@ describe('EDVService', () => {
       expect(storage.delete).toHaveBeenCalledWith({});
     });
 
+    it('does not wait on another EDV insert', async () => {
+      let releaseStaging;
+      const stagingGate = new Promise(resolve => {
+        releaseStaging = resolve;
+      });
+      const staging = {insert: jest.fn(() => stagingGate)};
+      const production = {insert: jest.fn().mockResolvedValue('ok')};
+      service.clients.set('https://edv-staging.example', {
+        storageInterface: staging,
+      });
+      service.clients.set('https://edv.example', {
+        storageInterface: production,
+      });
+
+      const stagingInsert = service.insert({
+        edvUrl: 'https://edv-staging.example',
+        id: '1',
+      });
+      await expect(
+        service.insert({edvUrl: 'https://edv.example', id: '2'}),
+      ).resolves.toBe('ok');
+      expect(production.insert).toHaveBeenCalledWith({id: '2'});
+
+      releaseStaging('staging-ok');
+      await expect(stagingInsert).resolves.toBe('staging-ok');
+    });
+
     it('inserts on another EDV after an earlier insert fails', async () => {
       const staging = {
         insert: jest.fn().mockRejectedValue(new Error('staging failed')),

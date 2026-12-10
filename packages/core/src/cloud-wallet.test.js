@@ -394,7 +394,7 @@ describe('cloud-wallet', () => {
       ).rejects.toThrow('staging down');
       await expect(
         cloudWallet.findDocumentByContentId('SyncMarkerDocument'),
-      ).resolves.toBeUndefined();
+      ).rejects.toThrow('staging down');
     });
 
     it('keeps the staging copy of a staging credential when both EDVs have it', async () => {
@@ -514,6 +514,108 @@ describe('cloud-wallet', () => {
           content: {id: credentialId, name: 'edited'},
         },
       });
+    });
+
+    it('does not retarget a staging credential onto production when staging failed to initialize', async () => {
+      const credentialId = 'https://creds-staging.truvera.io/both';
+      mockInitializeFromMnemonic.mockImplementation(async params => {
+        if (params.edvUrl === stagingUrl) {
+          throw new Error('staging down');
+        }
+      });
+      mockFind.mockResolvedValue({
+        documents: [{id: 'prod-doc', content: {id: credentialId}}],
+      });
+      const cloudWallet = await initializeCloudWallet({
+        dataStore: createMockDataStore(),
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      await expect(
+        cloudWallet.updateDocumentByContentId({
+          id: credentialId,
+          name: 'edited',
+        }),
+      ).rejects.toThrow(`EDV ${stagingUrl} is not initialized`);
+      expect(mockUpdate).not.toHaveBeenCalled();
+
+      const found = await cloudWallet.findDocumentByContentId(credentialId);
+      expect(found.id).toBe('prod-doc');
+    });
+
+    it('does not import a fallback copy while the preferred EDV cannot be listed', async () => {
+      const dataStore = createMockDataStore();
+      const credentialId = 'https://creds-staging.truvera.io/dup';
+      mockFind.mockImplementation(async params => {
+        if (params.edvUrl === stagingUrl) {
+          throw new Error('staging down');
+        }
+        return {
+          documents: [{content: {id: credentialId, from: 'production'}}],
+        };
+      });
+      dataStore.documents.getDocumentById.mockResolvedValue(null);
+      const cloudWallet = await initializeCloudWallet({
+        dataStore,
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      const pulled = await cloudWallet.pullDocuments();
+      expect(pulled.documents).toEqual([]);
+      expect(dataStore.documents.addDocument).not.toHaveBeenCalled();
+
+      mockFind.mockImplementation(async params => ({
+        documents: [
+          {
+            content: {
+              id: credentialId,
+              from: params.edvUrl === stagingUrl ? 'staging' : 'production',
+            },
+          },
+        ],
+      }));
+      const recovered = await cloudWallet.pullDocuments();
+      expect(recovered.documents.map(doc => doc.content.from)).toEqual([
+        'staging',
+      ]);
+      expect(dataStore.documents.addDocument).toHaveBeenCalledWith(
+        {id: credentialId, from: 'staging'},
+        {stopPropagation: true},
+      );
+    });
+
+    it('reports a failed non-preferred lookup instead of absence', async () => {
+      const credentialId = 'https://creds-testnet.truvera.io/abc';
+      mockFind.mockImplementation(async params => {
+        if (params.edvUrl === stagingUrl) {
+          throw new Error('staging down');
+        }
+        return {documents: []};
+      });
+      const cloudWallet = await initializeCloudWallet({
+        dataStore: createMockDataStore(),
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      await expect(
+        cloudWallet.findDocumentByContentId(credentialId),
+      ).rejects.toThrow('staging down');
+      await expect(
+        cloudWallet.updateDocumentByContentId({
+          id: credentialId,
+          name: 'edited',
+        }),
+      ).rejects.toThrow('staging down');
+      expect(mockUpdate).not.toHaveBeenCalled();
     });
 
     it('does not update a fallback copy when the preferred EDV cannot be checked', async () => {
