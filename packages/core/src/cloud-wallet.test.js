@@ -34,6 +34,7 @@ const mockDecryptMasterKey = jest
   .mockResolvedValue(new Uint8Array([1, 2, 3]));
 const mockGetController = jest.fn().mockResolvedValue('mock-controller');
 const mockInsert = jest.fn().mockResolvedValue(undefined);
+const mockUpdate = jest.fn().mockResolvedValue(undefined);
 const mockDelete = jest.fn().mockResolvedValue(undefined);
 
 jest.mock('@docknetwork/wallet-sdk-wasm/src/services/edv', () => ({
@@ -50,6 +51,7 @@ jest.mock('@docknetwork/wallet-sdk-wasm/src/services/edv', () => ({
     decryptMasterKey: (...args) => mockDecryptMasterKey(...args),
     getController: (...args) => mockGetController(...args),
     insert: (...args) => mockInsert(...args),
+    update: (...args) => mockUpdate(...args),
     delete: (...args) => mockDelete(...args),
   },
 }));
@@ -437,6 +439,272 @@ describe('cloud-wallet', () => {
           endpoints: [{id: 'production', edvUrl, authKey}],
         }),
       ).rejects.toThrow('prod down');
+    });
+
+    it('throws when no EDV endpoint can be initialized', async () => {
+      mockInitializeFromMnemonic.mockRejectedValue(new Error('down'));
+
+      await expect(
+        initializeCloudWallet({
+          dataStore: createMockDataStore(),
+          edvUrl,
+          authKey,
+          mnemonic: 'test mnemonic phrase',
+          endpoints: [
+            {id: 'staging', edvUrl: stagingUrl, authKey: 'staging-key'},
+            {
+              id: 'staging',
+              edvUrl: 'https://edv-staging-2.example.com',
+              authKey: 'staging-key-2',
+            },
+          ],
+        }),
+      ).rejects.toThrow('No EDV endpoint could be initialized');
+    });
+
+    it('inserts a new document into the EDV its id routes to', async () => {
+      const dataStore = createMockDataStore();
+      const credentialId = 'https://creds-staging.truvera.io/new';
+      const cloudWallet = await initializeCloudWallet({
+        dataStore,
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      dataStore.events.emit('DocumentCreated', {
+        id: credentialId,
+        type: 'VC',
+      });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await cloudWallet.waitForEdvIdle();
+
+      expect(mockInsert).toHaveBeenCalledWith({
+        edvUrl: stagingUrl,
+        document: {content: {id: credentialId, type: 'VC'}},
+      });
+    });
+
+    it('updates a document in the EDV that holds it', async () => {
+      const credentialId = 'https://creds.truvera.io/edit';
+      mockFind.mockImplementation(async params => {
+        if (params.equals) {
+          return {documents: [{id: 'edv-doc', content: {id: credentialId}}]};
+        }
+        return {documents: []};
+      });
+      const cloudWallet = await initializeCloudWallet({
+        dataStore: createMockDataStore(),
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      await cloudWallet.updateDocumentByContentId({
+        id: credentialId,
+        name: 'edited',
+      });
+
+      expect(mockUpdate).toHaveBeenCalledWith({
+        edvUrl,
+        document: {
+          id: 'edv-doc',
+          content: {id: credentialId, name: 'edited'},
+        },
+      });
+    });
+
+    it('does not update a fallback copy when the preferred EDV cannot be checked', async () => {
+      const credentialId = 'https://creds-staging.truvera.io/outage';
+      mockFind.mockImplementation(async params => {
+        if (params.edvUrl === stagingUrl) {
+          throw new Error('staging down');
+        }
+        return {documents: [{id: 'prod-doc', content: {id: credentialId}}]};
+      });
+      const cloudWallet = await initializeCloudWallet({
+        dataStore: createMockDataStore(),
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      await expect(
+        cloudWallet.updateDocumentByContentId({
+          id: credentialId,
+          name: 'edited',
+        }),
+      ).rejects.toThrow('staging down');
+      expect(mockUpdate).not.toHaveBeenCalled();
+
+      const found = await cloudWallet.findDocumentByContentId(credentialId);
+      expect(found.id).toBe('prod-doc');
+    });
+
+    it('updates the fallback copy after the preferred EDV confirms it is absent', async () => {
+      const credentialId = 'https://creds-staging.truvera.io/legacy';
+      mockFind.mockImplementation(async params => {
+        if (params.edvUrl === stagingUrl) {
+          return {documents: []};
+        }
+        return {documents: [{id: 'prod-doc', content: {id: credentialId}}]};
+      });
+      const cloudWallet = await initializeCloudWallet({
+        dataStore: createMockDataStore(),
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      await cloudWallet.updateDocumentByContentId({
+        id: credentialId,
+        name: 'edited',
+      });
+
+      expect(mockUpdate).toHaveBeenCalledWith({
+        edvUrl,
+        document: {
+          id: 'prod-doc',
+          content: {id: credentialId, name: 'edited'},
+        },
+      });
+    });
+
+    it('throws when the document to update is not in any EDV', async () => {
+      mockFind.mockResolvedValue({documents: []});
+      const cloudWallet = await initializeCloudWallet({
+        dataStore: createMockDataStore(),
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      await expect(
+        cloudWallet.updateDocumentByContentId({
+          id: 'https://creds.truvera.io/missing',
+        }),
+      ).rejects.toThrow('Document not found in EDV');
+    });
+
+    it('keeps a surviving copy out of later pulls when one delete fails', async () => {
+      const dataStore = createMockDataStore();
+      const credentialId = 'https://creds-staging.truvera.io/partial';
+      mockFind.mockImplementation(async params => ({
+        documents: [
+          {id: `doc-in-${params.edvUrl}`, content: {id: credentialId}},
+        ],
+      }));
+      mockDelete.mockImplementation(async params => {
+        if (params.edvUrl === stagingUrl) {
+          throw new Error('staging delete failed');
+        }
+      });
+      const cloudWallet = await initializeCloudWallet({
+        dataStore,
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      dataStore.events.emit('DocumentDeleted', credentialId);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await cloudWallet.waitForEdvIdle();
+
+      expect(mockDelete.mock.calls.map(call => call[0].edvUrl)).toEqual([
+        stagingUrl,
+        edvUrl,
+      ]);
+      expect(dataStore.documents.addDocument).not.toHaveBeenCalled();
+
+      dataStore.documents.getDocumentById.mockResolvedValue(null);
+      const pulled = await cloudWallet.pullDocuments();
+      expect(pulled.documents).toEqual([]);
+      expect(dataStore.documents.addDocument).not.toHaveBeenCalled();
+    });
+
+    it('does nothing when the document is absent from every EDV', async () => {
+      const dataStore = createMockDataStore();
+      mockFind.mockResolvedValue({documents: []});
+      const cloudWallet = await initializeCloudWallet({
+        dataStore,
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      dataStore.events.emit(
+        'DocumentDeleted',
+        'https://creds.truvera.io/missing',
+      );
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await cloudWallet.waitForEdvIdle();
+
+      expect(mockDelete).not.toHaveBeenCalled();
+    });
+
+    it('skips pulled documents that have no content id', async () => {
+      const dataStore = createMockDataStore();
+      mockFind.mockResolvedValue({
+        documents: [
+          {content: {name: 'nameless'}},
+          {content: {id: 'https://creds.truvera.io/kept'}},
+        ],
+      });
+      dataStore.documents.getDocumentById.mockResolvedValue({id: 'already'});
+      const cloudWallet = await initializeCloudWallet({
+        dataStore,
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: [{id: 'production', edvUrl, authKey}],
+      });
+
+      const pulled = await cloudWallet.pullDocuments();
+
+      expect(pulled.documents.map(doc => doc.content.id)).toEqual([
+        'https://creds.truvera.io/kept',
+      ]);
+      expect(dataStore.documents.addDocument).not.toHaveBeenCalled();
+    });
+
+    it('throws when every EDV fails to pull', async () => {
+      mockFind.mockRejectedValue(new Error('all down'));
+      const cloudWallet = await initializeCloudWallet({
+        dataStore: createMockDataStore(),
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      await expect(cloudWallet.pullDocuments()).rejects.toThrow('all down');
+    });
+
+    it('deletes every document from every initialized EDV', async () => {
+      mockFind.mockImplementation(async params => ({
+        documents: [{id: `doc-${params.edvUrl}`}],
+      }));
+      const cloudWallet = await initializeCloudWallet({
+        dataStore: createMockDataStore(),
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      await cloudWallet.clearEdvDocuments();
+
+      expect(mockDelete.mock.calls.map(call => call[0])).toEqual([
+        {edvUrl, document: {id: `doc-${edvUrl}`}},
+        {edvUrl: stagingUrl, document: {id: `doc-${stagingUrl}`}},
+      ]);
     });
   });
 

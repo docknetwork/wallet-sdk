@@ -555,6 +555,7 @@ export async function initializeCloudWallet({
 
   const documentQueues = new Map<string, DocumentQueue>();
   const activeOperations = new Set<Promise<any>>();
+  const pendingDeletes = new Set<string>();
 
   async function processQueue(docId: string) {
     const queue = documentQueues.get(docId);
@@ -635,13 +636,20 @@ export async function initializeCloudWallet({
   async function locateDocument(id) {
     const targets = edvEndpointsForFetch(id, resolvedEndpoints);
     let writeTargetError;
+    let fallback;
 
     for (const endpoint of targets) {
       try {
         const result = await findInEndpoint(endpoint, id);
         const document = result.documents[0];
-        if (document) {
+        if (!document) {
+          continue;
+        }
+        if (endpoint === targets[0]) {
           return {document, endpoint};
+        }
+        if (!fallback) {
+          fallback = {document, endpoint};
         }
       } catch (error) {
         if (endpoint === targets[0]) {
@@ -653,10 +661,14 @@ export async function initializeCloudWallet({
       }
     }
 
-    // New documents are written to targets[0]. If it could not be checked,
-    // "not found" could make the caller insert a duplicate there.
-    if (writeTargetError) {
+    // A fallback copy can be read while the preferred EDV is down. Updating it
+    // would leave the preferred copy stale, so callers that write must see the error.
+    if (writeTargetError && !fallback) {
       throw writeTargetError;
+    }
+
+    if (fallback) {
+      return {...fallback, writeTargetError};
     }
 
     return {document: undefined, endpoint: undefined};
@@ -668,9 +680,15 @@ export async function initializeCloudWallet({
   }
 
   async function updateDocumentByContentId(documentContent) {
-    const {document: edvDocument, endpoint} = await locateDocument(
-      documentContent.id,
-    );
+    const {
+      document: edvDocument,
+      endpoint,
+      writeTargetError,
+    } = await locateDocument(documentContent.id);
+
+    if (writeTargetError) {
+      throw writeTargetError;
+    }
 
     if (!edvDocument || !endpoint) {
       throw new Error('Document not found in EDV');
@@ -717,6 +735,7 @@ export async function initializeCloudWallet({
         logger.debug(`Removing document from EDV: ${documentId}`);
         // Delete every copy. A copy left in the other EDV would be pulled back.
         let removed = 0;
+        let failed = false;
         for (const endpoint of edvEndpointsForFetch(
           documentId,
           resolvedEndpoints,
@@ -731,11 +750,17 @@ export async function initializeCloudWallet({
               removed += 1;
             }
           } catch (error) {
+            failed = true;
             logger.error(
               `Unable to remove ${documentId} from ${endpoint.edvUrl}: ${error.message}`,
             );
           }
         }
+        if (failed) {
+          pendingDeletes.add(documentId);
+          return;
+        }
+        pendingDeletes.delete(documentId);
         if (!removed) {
           logger.debug(`Document ${documentId} not found in any EDV`);
           return;
@@ -821,7 +846,7 @@ export async function initializeCloudWallet({
 
       for (const doc of allDocs.documents) {
         const id = doc?.content?.id;
-        if (!id) {
+        if (!id || pendingDeletes.has(id)) {
           continue;
         }
         const rank = edvEndpointsForFetch(id, resolvedEndpoints).indexOf(

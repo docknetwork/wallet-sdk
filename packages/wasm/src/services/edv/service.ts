@@ -62,14 +62,17 @@ export class EDVService {
     this.clients = new Map();
   }
 
-  rememberClient(edvUrl) {
+  rememberClient(edvUrl, client?) {
     if (!this.clients) {
       this.clients = new Map();
     }
-    this.clients.set(edvUrl, {
-      storageInterface: this.storageInterface,
-      controller: this.controller,
-    });
+    this.clients.set(
+      edvUrl,
+      client || {
+        storageInterface: this.storageInterface,
+        controller: this.controller,
+      },
+    );
   }
 
   storageFor(edvUrl) {
@@ -174,6 +177,7 @@ export class EDVService {
     // replace the client other calls rely on.
     this.storageInterface = storageInterface;
     this.controller = controller;
+    return {storageInterface, controller};
   }
 
   async initializeFromMnemonic({
@@ -204,7 +208,7 @@ export class EDVService {
 
     const { verificationKey, agreementKey, hmacKey } = await this.deriveKeys(masterKey);
 
-    await this.initialize({
+    const client = await this.initialize({
       hmacKey,
       agreementKey,
       verificationKey,
@@ -215,7 +219,7 @@ export class EDVService {
     // Only the cloud wallet vault is registered per URL. Key-mapping vaults
     // for passkeys and biometrics call initialize() on the same URL and must not
     // replace it.
-    this.rememberClient(edvUrl);
+    this.rememberClient(edvUrl, client);
   }
 
   /**
@@ -378,13 +382,15 @@ export class EDVService {
   insert(params: any = {}) {
     const {edvUrl, rest} = this.splitEdvUrl(params);
     const storage = this.storageFor(edvUrl);
-    this.insertQueue = this.insertQueue.then(() => {
-      return storage.insert(rest).catch(error => {
-        logger.error('Insert failed:', error);
-        throw error;
-      });
+    const operation = this.insertQueue.then(() => storage.insert(rest));
+    this.insertQueue = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation.catch(error => {
+      logger.error('Insert failed:', error);
+      throw error;
     });
-    return this.insertQueue;
   }
 
   /**

@@ -1,6 +1,7 @@
 import {
   edvEndpointForWrite,
   edvEndpointsForFetch,
+  endpointsInFallbackOrder,
   guessEdvEnvironment,
 } from './edv-endpoints';
 
@@ -83,6 +84,19 @@ describe('edvEndpointsForFetch', () => {
         endpoint => endpoint.id,
       ),
     ).toEqual(['production', 'staging']);
+  });
+
+  it('orders any other endpoint after production and staging', () => {
+    const other = {
+      id: 'other',
+      edvUrl: 'https://edv-other.example',
+      authKey: 'other',
+    };
+    expect(
+      endpointsInFallbackOrder([other, staging, production]).map(
+        endpoint => endpoint.id,
+      ),
+    ).toEqual(['production', 'staging', 'other']);
   });
 
   it('skips staging when the build does not include it', () => {
