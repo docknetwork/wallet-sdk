@@ -855,8 +855,7 @@ export async function initializeCloudWallet({
   async function pullDocuments() {
     logger.debug('Pulling documents from EDV');
 
-    // A document can exist in both EDVs. Keep the copy from the EDV its id routes to.
-    const chosen = new Map<string, {doc: any; rank: number}>();
+    const candidates: {doc: any; endpoint: CloudWalletEdvEndpoint}[] = [];
     const checked = new Set<CloudWalletEdvEndpoint>();
     let pulled = 0;
     let lastError;
@@ -880,28 +879,34 @@ export async function initializeCloudWallet({
       );
 
       for (const doc of allDocs.documents) {
-        const id = doc?.content?.id;
-        if (!id || pendingDeletes.has(id)) {
-          continue;
-        }
-        const targets = edvEndpointsForFetch(id, configuredEndpoints);
-        const preferred = targets[0];
-        // A fallback copy imported while the preferred EDV is unchecked would
-        // stay in the wallet after that EDV recovers, because pulls do not replace
-        // a document the wallet already has.
-        if (endpoint !== preferred && !checked.has(preferred)) {
-          continue;
-        }
-        const rank = targets.indexOf(endpoint);
-        const current = chosen.get(id);
-        if (!current || rank < current.rank) {
-          chosen.set(id, {doc, rank});
-        }
+        candidates.push({doc, endpoint});
       }
     }
 
     if (pulled === 0 && lastError) {
       throw lastError;
+    }
+
+    // A document can exist in both EDVs. Keep the copy from the EDV its id routes to.
+    const chosen = new Map<string, {doc: any; rank: number}>();
+    for (const {doc, endpoint} of candidates) {
+      const id = doc?.content?.id;
+      if (!id || pendingDeletes.has(id)) {
+        continue;
+      }
+      const targets = edvEndpointsForFetch(id, configuredEndpoints);
+      const preferred = targets[0];
+      // A fallback copy imported while the preferred EDV is unchecked would
+      // stay in the wallet after that EDV recovers, because pulls do not replace
+      // a document the wallet already has.
+      if (endpoint !== preferred && !checked.has(preferred)) {
+        continue;
+      }
+      const rank = targets.indexOf(endpoint);
+      const current = chosen.get(id);
+      if (!current || rank < current.rank) {
+        chosen.set(id, {doc, rank});
+      }
     }
 
     const documents = [];

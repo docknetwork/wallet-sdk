@@ -524,6 +524,32 @@ describe('EDVService', () => {
       expect(production.insert).toHaveBeenCalledWith({id: '2'});
     });
 
+    it('serializes inserts with and without the URL of the active vault', async () => {
+      let releaseFirst;
+      const firstGate = new Promise(resolve => {
+        releaseFirst = resolve;
+      });
+      const storage = {
+        insert: jest
+          .fn()
+          .mockImplementationOnce(() => firstGate)
+          .mockResolvedValue('second'),
+      };
+      service.storageInterface = storage;
+      service.clients.set('https://edv.example', {storageInterface: storage});
+
+      const first = service.insert({id: '1'});
+      const second = service.insert({edvUrl: 'https://edv.example', id: '2'});
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(storage.insert).toHaveBeenCalledTimes(1);
+
+      releaseFirst('first');
+      await expect(first).resolves.toBe('first');
+      await expect(second).resolves.toBe('second');
+      expect(storage.insert).toHaveBeenNthCalledWith(2, {id: '2'});
+    });
+
     it('rejects insert failures after logging them', async () => {
       service.storageInterface = {
         insert: jest.fn().mockRejectedValue(new Error('insert failed')),

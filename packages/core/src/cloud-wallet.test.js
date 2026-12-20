@@ -590,6 +590,33 @@ describe('cloud-wallet', () => {
       );
     });
 
+    it('imports a production-only copy of a staging credential once staging is listed', async () => {
+      const dataStore = createMockDataStore();
+      const credentialId = 'https://creds-staging.truvera.io/prod-only';
+      mockFind.mockImplementation(async params =>
+        params.edvUrl === edvUrl
+          ? {documents: [{content: {id: credentialId, from: 'production'}}]}
+          : {documents: []},
+      );
+      dataStore.documents.getDocumentById.mockResolvedValue(null);
+      const cloudWallet = await initializeCloudWallet({
+        dataStore,
+        edvUrl,
+        authKey,
+        mnemonic: 'test mnemonic phrase',
+        endpoints: bothEndpoints,
+      });
+
+      const pulled = await cloudWallet.pullDocuments();
+      expect(pulled.documents.map(doc => doc.content.from)).toEqual([
+        'production',
+      ]);
+      expect(dataStore.documents.addDocument).toHaveBeenCalledWith(
+        {id: credentialId, from: 'production'},
+        {stopPropagation: true},
+      );
+    });
+
     it('reports a failed non-preferred lookup instead of absence', async () => {
       const credentialId = 'https://creds-testnet.truvera.io/abc';
       mockFind.mockImplementation(async params => {
